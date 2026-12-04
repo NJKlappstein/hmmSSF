@@ -116,17 +116,31 @@ stopifnot(any(ps$stage == "short" & !is.finite(ps$objective)),
           any(nzchar(ps$message[ps$stage == "short" & !is.finite(ps$objective)])),
           all(is.finite(ps$objective[ps$stage == "long"])))
 
-# One SSF covariate, two tracks and a factor transition covariate exercise
-# model-matrix dimensions and factor expansion.
+# Retain missing SSF rows and build the transition matrix from observed rows.
 dat2 <- dat
 dat2$ID <- ifelse(dat2$stratum <= 6, "A", "B")
 dat2$group <- factor(ifelse(dat2$stratum %% 2 == 0, "night", "day"))
+dat2$x[1L] <- NA_real_
+dat2$group[dat2$obs == 0] <- NA
+make_inputs <- getFromNamespace("hmmssf_objective_inputs", "hmmSSF")
+inputs <- make_inputs(~x, ~group, dat2, 2)
+stopifnot(identical(rownames(inputs$ssf_MM), rownames(dat2)),
+          is.na(inputs$ssf_MM[1L, "x"]),
+          identical(rownames(inputs$tpm_MM), rownames(dat2)[dat2$obs == 1]),
+          identical(colnames(inputs$tpm_MM), c("(Intercept)", "groupnight")))
+
 one_cov <- suppressWarnings(hmmSSF_multistart(~x, tpm_formula = ~group,
   n_states = 2, data = dat2, ssf_par0 = matrix(c(0.5, -0.5), nrow = 1),
   n_starts = 2, n_long = 1, seed = 6, short_maxit = 5, long_maxit = 5))
+one_cov_single <- hmmSSF(~x, tpm_formula = ~group,
+  n_states = 2, data = dat2, ssf_par0 = matrix(c(0.5, -0.5), nrow = 1),
+  optim_opts = list(maxit = 5), diagnose = TRUE)
 stopifnot(is.finite(one_cov$fit$value),
           nrow(one_cov$par$ssf) == 1L, nrow(one_cov$par$tpm) == 2L,
-          is.finite(diagnose_hmmSSF(one_cov)$max_abs_gradient))
+          is.finite(diagnose_hmmSSF(one_cov)$max_abs_gradient),
+          is.finite(one_cov_single$fit$value),
+          identical(one_cov_single$args$tpm_cov, one_cov$args$tpm_cov),
+          is.finite(one_cov_single$diagnostics$max_abs_gradient))
 
 # Regression: the upstream nllk replaces overflow-induced NaN densities with 1
 # and can return a finite objective. The multi-start fit must reject that run.
@@ -138,6 +152,14 @@ overflow <- try(hmmSSF_multistart(~x + y, n_states = 2, data = extreme,
   jitter_sd = 0, short_maxit = 2, long_maxit = 2), silent = TRUE)
 stopifnot(inherits(overflow, "try-error"),
           grepl("overflow", as.character(overflow), fixed = TRUE))
+
+# The initial predictor 700 is finite, but the Nelder-Mead simplex tries
+# a larger coefficient that overflows. The run should still return a fit.
+near_limit <- suppressWarnings(hmmSSF_multistart(~x, n_states = 2, data = extreme,
+  ssf_par0 = matrix(c(700, 0), nrow = 1), n_starts = 1, n_long = 1,
+  short_maxit = 5, long_maxit = 5))
+stopifnot(is.finite(near_limit$fit$value),
+          near_limit$multistart$short_runs[[1L]]$rejected_evaluations > 0L)
 
 # Main interface: defaults remain single-start and preserve the existing fields.
 stopifnot(identical(names(single), c("par", "fit", "args")))
@@ -195,10 +217,9 @@ stopifnot("rejected_evaluations" %in% names(fit$multistart$summary))
 # Finite individual terms can still overflow when added in the denominator.
 sum_overflow <- data.frame(ID = 1, stratum = rep(1:2, each = 3),
                            obs = rep(c(1, 0, 0), 2), x = 1, w = 1)
-make_inputs <- getFromNamespace("hmmssf_objective_inputs", "hmmSSF")
-checked_objective <- getFromNamespace("hmmssf_checked_nllk", "hmmSSF")
+evaluate_nllk <- getFromNamespace("hmmssf_nllk", "hmmSSF")
 inputs <- make_inputs(~x, ~1, sum_overflow, 2)
-failed <- tryCatch(checked_objective(c(709, 0, -2, -2), inputs, sum_overflow$obs == 1),
+failed <- tryCatch(evaluate_nllk(c(709, 0, -2, -2), inputs, sum_overflow$obs == 1),
                    hmmssf_numerical_error = identity)
 stopifnot(inherits(failed, "hmmssf_numerical_error"))
 

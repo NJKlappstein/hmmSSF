@@ -31,8 +31,8 @@ diagnose_hmmSSF <- function(mod, gradient = TRUE, eigen_tol = sqrt(.Machine$doub
     grad <- tryCatch({
       inputs <- hmmssf_objective_inputs(mod$args$ssf_formula, mod$args$tpm_formula,
                                         mod$args$data, mod$args$n_states)
-      objective <- function(par) hmmssf_checked_nllk(par, inputs, mod$args$data$obs == 1)
-      numDeriv::grad(func = objective, x = mod$fit$par)
+      numDeriv::grad(func = hmmssf_nllk, x = mod$fit$par, inputs = inputs,
+                     observed_rows = mod$args$data$obs == 1)
     }, error = function(e) {
       messages <<- c(messages, paste("Gradient unavailable:", conditionMessage(e)))
       NULL
@@ -65,61 +65,4 @@ diagnose_hmmSSF <- function(mod, gradient = TRUE, eigen_tol = sqrt(.Machine$doub
        objective = mod$fit$value, gradient = grad, max_abs_gradient = max_grad,
        hessian_eigenvalues = eigenvalues, hessian_status = status,
        hessian_condition = condition, messages = messages)
-}
-
-# Construct the same likelihood inputs as hmmSSF without changing R options.
-hmmssf_objective_inputs <- function(ssf_formula, tpm_formula, data, n_states) {
-  obs <- subset(data, obs == 1)
-  ssf_frame <- stats::model.frame(ssf_formula, data = data, na.action = stats::na.pass)
-  tpm_frame <- stats::model.frame(tpm_formula, data = obs, na.action = stats::na.pass)
-  ssf_MM <- model.matrix(ssf_formula, ssf_frame)
-  ssf_MM <- ssf_MM[, colnames(ssf_MM) != "(Intercept)", drop = FALSE]
-  tpm_MM <- model.matrix(tpm_formula, tpm_frame)
-  list(ssf_MM = ssf_MM, tpm_MM = tpm_MM, ID = data$ID,
-       stratum = data$stratum, n_states = n_states,
-       sampling_densities = data$w, n_obs = nrow(obs))
-}
-
-# nllk() replaces missing state densities by one. That behavior is useful for
-# missing observations but can also hide numerical overflow. Reject overflow
-# for finite predictors and unexpected non-finite densities before calling it.
-hmmssf_checked_nllk <- function(par, inputs, observed_rows) {
-  parameters <- format_par(par, inputs$n_states, colnames(inputs$ssf_MM),
-                           colnames(inputs$tpm_MM))
-  lp <- inputs$ssf_MM %*% parameters$ssf
-  log_limit <- log(.Machine$double.xmax)
-  weighted_lp <- lp - log(inputs$sampling_densities)
-  if (any(is.infinite(lp)) || any(is.infinite(weighted_lp)) ||
-      any(lp[is.finite(lp)] > log_limit) ||
-      any(weighted_lp[is.finite(weighted_lp)] > log_limit))
-    hmmssf_numerical_error("Numerical overflow in state-dependent densities")
-  densities <- state_dens_rcpp(lp, inputs$stratum, inputs$n_states,
-                                inputs$sampling_densities, inputs$n_obs)
-  observed_lp <- lp[observed_rows, , drop = FALSE]
-  if (any(is.finite(observed_lp) & (!is.finite(densities) | densities <= 0)))
-    hmmssf_numerical_error("State-dependent density is non-positive or non-finite")
-  hmmssf_forward_nllk(densities, parameters$tpm, inputs$tpm_MM, inputs$ID,
-                     inputs$stratum, inputs$n_states, check = TRUE)
-}
-
-# Mark numerical failures so optimisers may reject a trial point without
-# hiding unrelated programming or input errors.
-hmmssf_numerical_error <- function(message) {
-  stop(structure(list(message = message, call = NULL),
-                 class = c("hmmssf_numerical_error", "error", "condition")))
-}
-
-# A non-finite trial value is outside the numerically evaluable region. The
-# starting point is checked separately, and unrelated errors still propagate.
-hmmssf_safe_objective <- function(fn, counter) {
-  force(fn)
-  force(counter)
-  function(par) {
-    value <- tryCatch(fn(par), hmmssf_numerical_error = function(e) NA_real_)
-    if (length(value) != 1L || !is.finite(value)) {
-      counter$rejected <- counter$rejected + 1L
-      return(Inf)
-    }
-    value
-  }
 }

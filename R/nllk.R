@@ -20,30 +20,44 @@ nllk <- function(par,
                  sampling_densities,
                  n_obs)
 {
-  # format parameters into matrices
-  par <- format_par(par = par, n_states = n_states,
-                    ssf_cov = colnames(ssf_MM),
-                    tpm_cov = colnames(tpm_MM))
-
-  # calculate linear predictors for the ssf
-  ssf_LP <- ssf_MM %*% par$ssf
-
-  # get state-dependent densities
-  densities <- state_dens_rcpp(linear_pred = ssf_LP,
-                               stratum = stratum,
-                               n_states = n_states,
-                               sampling_densities = sampling_densities,
-                               n_obs = n_obs)
-  hmmssf_forward_nllk(densities, par$tpm, tpm_MM, ID, stratum, n_states)
+  inputs <- list(ssf_MM = ssf_MM, tpm_MM = tpm_MM, ID = ID, stratum = stratum,
+                 n_states = n_states, sampling_densities = sampling_densities,
+                 n_obs = n_obs)
+  hmmssf_nllk(par, inputs)
 }
 
-hmmssf_forward_nllk <- function(densities, tpm, tpm_MM, ID, stratum,
-                                n_states, check = FALSE) {
+# Supplying observed rows enables numerical checks for the multistart and gradient.
+hmmssf_nllk <- function(par, inputs, observed_rows = NULL) {
+  check <- !is.null(observed_rows)
+  n_states <- inputs$n_states
+  stratum <- inputs$stratum
+  ID <- inputs$ID
+  parameters <- format_par(par, n_states, colnames(inputs$ssf_MM),
+                            colnames(inputs$tpm_MM))
+  lp <- inputs$ssf_MM %*% parameters$ssf
+
+  # Check for numerical failures before treating missing densities as neutral.
+  if (check) {
+    log_limit <- log(.Machine$double.xmax)
+    weighted_lp <- lp - log(inputs$sampling_densities)
+    if (any(is.infinite(lp)) || any(is.infinite(weighted_lp)) ||
+        any(lp[is.finite(lp)] > log_limit) ||
+        any(weighted_lp[is.finite(weighted_lp)] > log_limit))
+      hmmssf_numerical_error("Numerical overflow in state-dependent densities")
+  }
+  densities <- state_dens_rcpp(lp, stratum, n_states, inputs$sampling_densities,
+                              inputs$n_obs)
+  if (check) {
+    observed_lp <- lp[observed_rows, , drop = FALSE]
+    if (any(is.finite(observed_lp) & (!is.finite(densities) | densities <= 0)))
+      hmmssf_numerical_error("State-dependent density is non-positive or non-finite")
+  }
+
   densities <- ifelse(is.na(densities), 1, densities)
   # get array of all time-dependent transition probability matrices
   Gamma <- moveHMM:::trMatrix_rcpp(nbStates = n_states,
-                                   beta = tpm,
-                                   covs = tpm_MM)
+                                  beta = parameters$tpm,
+                                  covs = inputs$tpm_MM)
 
   # get delta from stationary distribution
   initial_matrix <- t(diag(n_states) - Gamma[,,1] + 1)
@@ -81,4 +95,9 @@ hmmssf_forward_nllk <- function(densities, tpm, tpm_MM, ID, stratum,
 
   return(-llk)
 
+}
+
+hmmssf_numerical_error <- function(message) {
+  stop(structure(list(message = message, call = NULL),
+                 class = c("hmmssf_numerical_error", "error", "condition")))
 }

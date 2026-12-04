@@ -39,11 +39,101 @@ hmmSSF_multistart <- function(ssf_formula, tpm_formula = ~1, n_states, data,
                               n_long = 3L, jitter_sd = 0.5, seed = 1L,
                               short_maxit = 100L, long_maxit = 5000L,
                               method = "Nelder-Mead", optim_opts = list()) {
+  setup <- hmmssf_multistart_inputs(ssf_formula, tpm_formula, n_states, data,
+                                   ssf_par0, tpm_par0, n_starts, n_long, jitter_sd,
+                                   seed, short_maxit, long_maxit, method, optim_opts)
+  inputs <- setup$inputs
+  observed_rows <- data$obs == 1
+  objective <- function(par) hmmssf_nllk(par, inputs, observed_rows)
+
+  # Keep the supplied start and perturb it for the remaining runs.
+  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv)
+  on.exit({
+    if (had_seed) {
+      assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+  set.seed(seed)
+  initial <- setup$initial
+  jitter_sd <- setup$jitter_sd
+  starts <- c(list(initial), lapply(seq_len(n_starts - 1L), function(i) {
+    initial + stats::rnorm(length(initial), sd = jitter_sd)
+  }))
+
+  # Run a short optimisation from each start and rank the finite results.
+  short_runs <- lapply(starts, hmmssf_run_start, objective = objective, method = method,
+                       control = c(optim_opts, list(maxit = short_maxit)))
+  short_summary <- hmmssf_run_summary(short_runs, "short", seq_along(short_runs))
+  eligible <- which(is.finite(short_summary$objective))
+  if (!length(eligible)) {
+    first_error <- short_runs[[1L]]$error
+    if (is.null(first_error)) first_error <- "non-finite objective"
+    stop("All short runs failed or returned non-finite objectives. First failure: ", first_error)
+  }
+  selected_short <- utils::head(eligible[order(short_summary$objective[eligible], eligible)], n_long)
+
+  # Continue the best short runs from where they stopped.
+  if (length(selected_short) < n_long)
+    warning("Fewer finite short runs than requested long runs; continuing ", length(selected_short), " run(s)")
+  long_starts <- lapply(short_runs[selected_short], function(run) run$par)
+  long_runs <- lapply(long_starts, hmmssf_run_start, objective = objective, method = method,
+                      control = c(optim_opts, list(maxit = long_maxit)))
+  long_summary <- hmmssf_run_summary(long_runs, "long", selected_short)
+  if (!any(is.finite(long_summary$objective)))
+    warning("All long runs failed; returning the best finite short run")
+
+  # Select the smallest objective across both stages. Break ties in favour of
+  # converged fits, then long runs, then the order in which the runs were tried.
+  summary <- rbind(short_summary, long_summary)
+  converged <- !is.na(summary$convergence) & summary$convergence == 0L
+  best <- order(summary$objective, !converged, summary$stage == "short",
+                seq_len(nrow(summary)))[1L]
+  fit <- c(short_runs, long_runs)[[best]]
+  best_stage <- summary$stage[best]
+  best_id <- summary$start[best]
+  if (best_stage == "short") warning("The selected result is a short run; inspect the long-run results")
+  if (is.null(fit$convergence) || fit$convergence != 0L)
+    warning("The selected optimisation did not report convergence; inspect the run summary and diagnostics")
+
+  # Calculate the Hessian only for the selected fit.
+  hessian_error <- NULL
+  fit$hessian <- tryCatch(stats::optimHess(par = fit$par, fn = objective, control = optim_opts),
+                          error = function(e) { hessian_error <<- conditionMessage(e); NULL })
+  if (!is.null(fit$hessian) && any(!is.finite(fit$hessian))) {
+    hessian_error <- "Non-finite Hessian"
+    fit$hessian <- NULL
+  }
+  if (is.null(fit$hessian)) warning("Hessian calculation failed; diagnostic and interval estimates may be unavailable")
+
+  args <- list(tpm_formula = tpm_formula, ssf_formula = ssf_formula, data = data,
+               n_states = n_states, ssf_cov = colnames(inputs$ssf_MM),
+               tpm_cov = colnames(inputs$tpm_MM))
+  pars <- format_par(fit$par, n_states, args$ssf_cov, args$tpm_cov)
+  mod <- list(par = pars, fit = fit, args = args,
+              multistart = list(seed = seed, jitter_sd = jitter_sd, starts = starts,
+                                short_runs = short_runs, long_runs = long_runs,
+                                summary = summary, selected_stage = best_stage,
+                                selected_start = best_id, method = method,
+                                short_maxit = short_maxit, long_maxit = long_maxit,
+                                optim_opts = optim_opts, hessian_error = hessian_error))
+  class(mod) <- c("hmmSSF", "list")
+  mod
+}
+
+hmmssf_multistart_inputs <- function(ssf_formula, tpm_formula, n_states, data,
+                                    ssf_par0, tpm_par0, n_starts, n_long, jitter_sd,
+                                    seed, short_maxit, long_maxit, method, optim_opts) {
+  # Check the optimisation settings before building any model matrices.
   positive_integer <- function(x) is.numeric(x) && length(x) == 1L &&
     is.finite(x) && x >= 1 && x == floor(x) && x <= .Machine$integer.max
   if (!positive_integer(n_states) || n_states < 2L) stop("'n_states' must be an integer >= 2")
-  for (name in c("n_starts", "n_long", "short_maxit", "long_maxit")) {
-    if (!positive_integer(get(name))) stop(paste0("'", name, "' must be a positive integer"))
+  run_limits <- list(n_starts = n_starts, n_long = n_long,
+                     short_maxit = short_maxit, long_maxit = long_maxit)
+  for (name in names(run_limits)) {
+    if (!positive_integer(run_limits[[name]])) stop("'", name, "' must be a positive integer")
   }
   if (n_long > n_starts) stop("'n_long' cannot exceed 'n_starts'")
   if (!is.numeric(seed) || length(seed) != 1L || !is.finite(seed) ||
@@ -58,6 +148,8 @@ hmmSSF_multistart <- function(ssf_formula, tpm_formula = ~1, n_states, data,
   if ("fnscale" %in% names(optim_opts) &&
       (length(optim_opts$fnscale) != 1L || !is.finite(optim_opts$fnscale) || optim_opts$fnscale <= 0))
     stop("optim_opts$fnscale must be positive and finite")
+
+  # Each track and stratum must be contiguous and each observed row must come first.
   if (!is.data.frame(data) || !all(c("ID", "stratum", "obs", "w") %in% names(data)))
     stop("'data' must contain ID, stratum, obs, and w columns")
   if (anyNA(data$ID) || anyNA(data$stratum) || anyNA(data$obs) ||
@@ -70,7 +162,6 @@ hmmSSF_multistart <- function(ssf_formula, tpm_formula = ~1, n_states, data,
   if (nrow(data) == 0L) stop("'data' must not be empty")
   if (any(lengths(data[c("ID", "stratum", "obs", "w")]) != nrow(data)))
     stop("ID, stratum, obs, and w must have one value per row")
-  # The upstream likelihood assumes consecutive strata and tracks.
   strat <- rle(as.numeric(data$stratum))
   track <- match(data$ID, unique(data$ID))
   ids <- rle(track)
@@ -85,8 +176,8 @@ hmmSSF_multistart <- function(ssf_formula, tpm_formula = ~1, n_states, data,
   if (any(tabulate(track[first]) < 2L))
     stop("Each track must contain at least two observed strata for the upstream likelihood")
 
+  # Check that the starting values match the covariates in the model matrices.
   inputs <- hmmssf_objective_inputs(ssf_formula, tpm_formula, data, n_states)
-  objective <- function(par) hmmssf_checked_nllk(par, inputs, data$obs == 1)
   n_ssf <- ncol(inputs$ssf_MM)
   n_tpm <- ncol(inputs$tpm_MM)
   if (n_ssf < 1L) stop("The SSF formula must contain at least one non-intercept term")
@@ -106,93 +197,62 @@ hmmSSF_multistart <- function(ssf_formula, tpm_formula = ~1, n_states, data,
   if (!is.numeric(jitter_sd) || !length(jitter_sd) ||
       !length(jitter_sd) %in% c(1L, length(initial)) || any(!is.finite(jitter_sd) | jitter_sd < 0))
     stop("'jitter_sd' must be non-negative and have length 1 or the number of parameters")
-  jitter_sd <- rep(jitter_sd, length.out = length(initial))
+  list(inputs = inputs, initial = initial, jitter_sd = rep(jitter_sd, length.out = length(initial)))
+}
 
-  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-  if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv)
-  on.exit(if (had_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv) else
-    if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
-      rm(".Random.seed", envir = .GlobalEnv), add = TRUE)
-  set.seed(seed)
-  starts <- lapply(seq_len(n_starts), function(i) {
-    if (i == 1L) initial else initial + stats::rnorm(length(initial), sd = jitter_sd)
-  })
-  run_one <- function(par, budget) {
-    warnings <- character()
-    counter <- new.env(parent = emptyenv())
-    counter$rejected <- 0L
-    safe_objective <- hmmssf_safe_objective(objective, counter)
-    result <- tryCatch(withCallingHandlers({
+hmmssf_run_start <- function(par, objective, method, control) {
+  warnings <- character()
+  counter <- new.env(parent = emptyenv())
+  counter$rejected <- 0L
+  safe_objective <- hmmssf_safe_objective(objective, counter)
+  result <- tryCatch(
+    withCallingHandlers({
       initial_value <- objective(par)
       if (length(initial_value) != 1L || !is.finite(initial_value))
         stop("Non-finite objective at the starting values")
-      stats::optim(par = par, fn = safe_objective, method = method,
-                   control = c(optim_opts, list(maxit = budget)))
-    },
-      warning = function(w) { warnings <<- c(warnings, conditionMessage(w)); invokeRestart("muffleWarning") }),
-      error = function(e) list(error = conditionMessage(e)))
-    result$warnings <- warnings
-    result$rejected_evaluations <- counter$rejected
-    result
+      stats::optim(par = par, fn = safe_objective, method = method, control = control)
+    }, warning = function(w) {
+      warnings <<- c(warnings, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }),
+    error = function(e) list(error = conditionMessage(e))
+  )
+  result$warnings <- warnings
+  result$rejected_evaluations <- counter$rejected
+  result
+}
+
+hmmssf_run_summary <- function(runs, stage, start_ids) {
+  data.frame(
+    stage = stage,
+    start = start_ids,
+    objective = vapply(runs, function(run) {
+      if (is.null(run$error) && length(run$value) == 1L &&
+          is.finite(run$value) && all(is.finite(run$par))) run$value else Inf
+    }, numeric(1)),
+    convergence = vapply(runs, function(run) {
+      if (is.null(run$convergence)) NA_integer_ else as.integer(run$convergence)
+    }, integer(1)),
+    rejected_evaluations = vapply(runs, function(run) run$rejected_evaluations, integer(1)),
+    message = vapply(runs, function(run) {
+      if (!is.null(run$error)) return(run$error)
+      if (is.null(run$message)) "" else run$message
+    }, character(1)),
+    warnings = vapply(runs, function(run) paste(run$warnings, collapse = "; "), character(1)),
+    stringsAsFactors = FALSE
+  )
+}
+
+# Reject invalid trial points while letting unrelated errors reach the caller.
+hmmssf_safe_objective <- function(fn, counter) {
+  force(fn)
+  force(counter)
+  function(par) {
+    value <- tryCatch(fn(par), hmmssf_numerical_error = function(e) NA_real_)
+    if (length(value) != 1L || !is.finite(value)) {
+      counter$rejected <- counter$rejected + 1L
+      return(Inf)
+    }
+    value
   }
-  shorts <- lapply(starts, run_one, budget = short_maxit)
-  value_of <- function(x) if (is.null(x$error) && length(x$value) == 1L &&
-                              is.finite(x$value) && all(is.finite(x$par))) x$value else Inf
-  short_values <- vapply(shorts, value_of, numeric(1))
-  eligible <- which(is.finite(short_values))
-  if (!length(eligible)) {
-    errors <- vapply(shorts, function(x) if (is.null(x$error)) "non-finite objective" else x$error, character(1))
-    stop("All short runs failed or returned non-finite objectives. First failure: ", errors[1])
-  }
-  selected_short <- utils::head(eligible[order(short_values[eligible], eligible)], n_long)
-  if (length(selected_short) < n_long)
-    warning("Fewer finite short runs than requested long runs; continuing ", length(selected_short), " run(s)")
-  longs <- lapply(shorts[selected_short], function(x) run_one(x$par, long_maxit))
-  long_values <- vapply(longs, value_of, numeric(1))
-  if (!any(is.finite(long_values))) warning("All long runs failed; returning the best finite short run")
-  all_values <- c(short_values, long_values)
-  # Break exact ties in favour of converged and then long runs.
-  all_runs <- c(shorts, longs)
-  converged <- vapply(all_runs, function(x)
-    length(x$convergence) == 1L && !is.na(x$convergence) && x$convergence == 0L, logical(1))
-  is_long <- c(rep(FALSE, length(shorts)), rep(TRUE, length(longs)))
-  best <- order(all_values, !converged, !is_long, seq_along(all_values))[1L]
-  best_stage <- if (best <= length(shorts)) "short" else "long"
-  best_id <- if (best_stage == "short") best else selected_short[best - length(shorts)]
-  fit <- if (best_stage == "short") shorts[[best]] else longs[[best - length(shorts)]]
-  if (best_stage == "short") warning("The selected result is a short run; inspect the long-run results")
-  if (is.null(fit$convergence) || fit$convergence != 0L)
-    warning("The selected optimisation did not report convergence; inspect the run summary and diagnostics")
-  hessian_error <- NULL
-  fit$hessian <- tryCatch(stats::optimHess(par = fit$par, fn = objective, control = optim_opts),
-                          error = function(e) { hessian_error <<- conditionMessage(e); NULL })
-  if (!is.null(fit$hessian) && any(!is.finite(fit$hessian))) {
-    hessian_error <- "Non-finite Hessian"
-    fit$hessian <- NULL
-  }
-  if (is.null(fit$hessian)) warning("Hessian calculation failed; diagnostic and interval estimates may be unavailable")
-  summarise <- function(results, stage, ids) {
-    data.frame(stage = stage, start = ids,
-               objective = vapply(results, value_of, numeric(1)),
-               convergence = vapply(results, function(x) if (is.null(x$convergence)) NA_integer_ else as.integer(x$convergence), integer(1)),
-               rejected_evaluations = vapply(results, function(x) x$rejected_evaluations, integer(1)),
-               message = vapply(results, function(x) if (!is.null(x$error)) x$error else if (!is.null(x$message)) x$message else "", character(1)),
-               warnings = vapply(results, function(x) paste(x$warnings, collapse = "; "), character(1)),
-               stringsAsFactors = FALSE)
-  }
-  summary <- rbind(summarise(shorts, "short", seq_along(shorts)),
-                   summarise(longs, "long", selected_short))
-  args <- list(tpm_formula = tpm_formula, ssf_formula = ssf_formula, data = data,
-               n_states = n_states, ssf_cov = colnames(inputs$ssf_MM),
-               tpm_cov = colnames(inputs$tpm_MM))
-  pars <- format_par(fit$par, n_states, args$ssf_cov, args$tpm_cov)
-  mod <- list(par = pars, fit = fit, args = args,
-              multistart = list(seed = seed, jitter_sd = jitter_sd, starts = starts,
-                                short_runs = shorts, long_runs = longs,
-                                summary = summary, selected_stage = best_stage,
-                                selected_start = best_id, method = method,
-                                short_maxit = short_maxit, long_maxit = long_maxit,
-                                optim_opts = optim_opts, hessian_error = hessian_error))
-  class(mod) <- c("hmmSSF", "list")
-  mod
 }

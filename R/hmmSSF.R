@@ -82,39 +82,24 @@ hmmSSF <- function(ssf_formula,
     return(mod)
   }
 
-  obs <- subset(data, obs == 1)
-
-  # get ssf model matrix (without intercept)
-  options(na.action = 'na.pass')
-  ssf_MM <- model.matrix(ssf_formula, data)
-  ssf_MM <- ssf_MM[, colnames(ssf_MM) != "(Intercept)", drop = FALSE]
-
-  # get transition probabilities model matrix
-  options(na.action = 'na.pass')
-  tpm_MM <- model.matrix(tpm_formula, obs)
+  # Preserve the single-start setting used by subsequent predict_ssf() calls.
+  options(na.action = "na.pass")
+  inputs <- hmmssf_objective_inputs(ssf_formula, tpm_formula, data, n_states)
+  ssf_cov <- colnames(inputs$ssf_MM)
+  tpm_cov <- colnames(inputs$tpm_MM)
 
   # get vector of parameters
   if(is.null(tpm_par0)) {
     # if tpm_par0 not provided, default to -2 for intercept and 0 elsewhere
-    tpm_par0 <- matrix(0, nrow = ncol(tpm_MM), ncol = n_states * (n_states - 1))
+    tpm_par0 <- matrix(0, nrow = ncol(inputs$tpm_MM), ncol = n_states * (n_states - 1))
     tpm_par0[1,] <- - 2
   }
   par <- c(ssf_par0, tpm_par0)
 
-  # get sampling densities for correction
-  #sampling_densities <- attr(data, "weights")
-  sampling_densities <- data$w
-
   # optimise negative log likelihood
   fit <- optim(par = par,
-               fn = nllk,
-               ssf_MM = ssf_MM,
-               tpm_MM = tpm_MM,
-               sampling_densities = sampling_densities,
-               stratum = data$stratum,
-               ID = data$ID,
-               n_states = n_states,
-               n_obs = nrow(obs),
+               fn = hmmssf_nllk,
+               inputs = inputs,
                control = optim_opts,
                hessian = TRUE,
                method = method)
@@ -122,16 +107,16 @@ hmmSSF <- function(ssf_formula,
   # unpack fitted parameters
   par <-  format_par(par = fit$par,
                      n_states = n_states,
-                     ssf_cov = colnames(ssf_MM),
-                     tpm_cov = colnames(tpm_MM))
+                     ssf_cov = ssf_cov,
+                     tpm_cov = tpm_cov)
 
   # save model formulation in model object
   args <- list(tpm_formula = tpm_formula,
                ssf_formula = ssf_formula,
                data = data,
                n_states = n_states,
-               ssf_cov = colnames(ssf_MM),
-               tpm_cov = colnames(tpm_MM))
+               ssf_cov = ssf_cov,
+               tpm_cov = tpm_cov)
 
   # returned object
   mod <- list(par = par,
@@ -143,4 +128,18 @@ hmmSSF <- function(ssf_formula,
     mod$diagnostics <- do.call(diagnose_hmmSSF, c(list(mod = mod), diagnose_opts))
 
   return(mod)
+}
+
+# Keep all choice-set rows for the SSF and only observed rows for transitions.
+# Retain missing values so the matrices stay aligned with their input rows.
+hmmssf_objective_inputs <- function(ssf_formula, tpm_formula, data, n_states) {
+  obs <- subset(data, obs == 1)
+  ssf_frame <- stats::model.frame(ssf_formula, data = data, na.action = stats::na.pass)
+  tpm_frame <- stats::model.frame(tpm_formula, data = obs, na.action = stats::na.pass)
+  ssf_MM <- model.matrix(ssf_formula, ssf_frame)
+  ssf_MM <- ssf_MM[, colnames(ssf_MM) != "(Intercept)", drop = FALSE]
+  tpm_MM <- model.matrix(tpm_formula, tpm_frame)
+  list(ssf_MM = ssf_MM, tpm_MM = tpm_MM, ID = data$ID,
+       stratum = data$stratum, n_states = n_states,
+       sampling_densities = data$w, n_obs = nrow(obs))
 }
